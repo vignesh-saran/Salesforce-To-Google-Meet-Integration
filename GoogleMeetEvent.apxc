@@ -1,0 +1,159 @@
+public with sharing class GoogleMeetEvent implements System.Queueable, Database.AllowsCallouts {
+    
+    public static Boolean isSapUpdate = false;
+
+    public class MeetResult {
+        public String meetLink;
+        public String eventLink;
+    }
+
+    private Id eventId;
+
+    // Constructor
+    public GoogleMeetEvent(Id eventId){
+        this.eventId = eventId;
+    }
+
+    public void execute(System.QueueableContext context){
+        try {
+            Event ev = [
+                SELECT Id, Subject, StartDateTime, EndDateTime, WhoId
+                FROM Event
+                WHERE Id = :eventId
+                LIMIT 1
+            ];
+
+            // Fetch related contacts (WhoId could be Contact)
+            List<Contact> contacts = new List<Contact>();
+            if (ev.WhoId != null && String.valueOf(ev.WhoId).startsWith('003')) { 
+                contacts = [
+                    SELECT Id, Email, Name 
+                    FROM Contact 
+                    WHERE Id = :ev.WhoId AND Email != null
+                ];
+            }
+
+            // Call Google API
+            MeetResult res = createGoogleEvent(ev, contacts);
+
+            // Debug Google Meet link and Event timing
+            if(res != null){
+                
+                // Update Salesforce Event Meeting URL
+                Event eventToUpdate = new Event(
+                    Id = ev.Id,
+                    Meeting_Url__c = res.meetLink
+                );
+
+                update eventToUpdate;
+                
+                System.debug('--- Google Meet Event Created ---');
+                System.debug('Meet Link: ' + res.meetLink);
+                System.debug('Event Link (Google Calendar): ' + res.eventLink);
+                System.debug('Event Start Time: ' + ev.StartDateTime);
+                System.debug('Event End Time: ' + ev.EndDateTime);
+                
+            }
+
+            // Send email to contacts
+            if(res != null && String.isNotBlank(res.meetLink) && !contacts.isEmpty()){
+                List<Messaging.SingleEmailMessage> emails = new List<Messaging.SingleEmailMessage>();
+
+                for(Contact c : contacts){
+                    Messaging.SingleEmailMessage mail = new Messaging.SingleEmailMessage();
+                    mail.setToAddresses(new String[]{c.Email});
+                    mail.setSubject('Meeting Scheduled: ' + ev.Subject);
+                    String body = 'Hello ' + c.Name + ',\n\n' +
+                                  'You have a meeting scheduled.\n\n' +
+                                  'Event: ' + ev.Subject + '\n' +
+                                  'Start Time: ' + ev.StartDateTime + '\n' +
+                                  'End Time: ' + ev.EndDateTime + '\n' +
+                                  'Google Meet Link: ' + res.meetLink + '\n\n' +
+                                  'Thanks';
+                    mail.setPlainTextBody(body);
+                    emails.add(mail);
+                }
+
+                if(!emails.isEmpty()){
+                    Messaging.sendEmail(emails);
+                    System.debug('Emails sent to contacts successfully.');
+                }
+            }
+
+        } catch (Exception e) {
+            System.debug('Queueable Exception: ' + e.getMessage());
+        }
+    }
+
+    public static MeetResult createGoogleEvent(Event ev, List<Contact> contacts) {
+        MeetResult result = new MeetResult();
+
+        try {
+            HttpRequest req = new HttpRequest();
+            req.setEndpoint('callout:Google_Calendar/calendar/v3/calendars/primary/events?conferenceDataVersion=1');
+            req.setMethod('POST');
+            req.setHeader('Content-Type', 'application/json');
+
+            Map<String,Object> event = new Map<String,Object>();
+            event.put('summary', ev.Subject);
+
+            event.put('start', new Map<String,Object>{
+                'dateTime' => ev.StartDateTime.formatGMT('yyyy-MM-dd\'T\'HH:mm:ss\'Z\''), 
+                'timeZone' => 'Asia/Kolkata'
+            });
+
+            event.put('end', new Map<String,Object>{
+                'dateTime' => ev.EndDateTime.formatGMT('yyyy-MM-dd\'T\'HH:mm:ss\'Z\''), 
+                'timeZone' => 'Asia/Kolkata'
+            });
+
+            // Add attendees
+            List<Object> attendees = new List<Object>();
+            for (Contact c : contacts) {
+                attendees.add(new Map<String,Object>{ 'email' => c.Email });
+            }
+            if (!attendees.isEmpty()) {
+                event.put('attendees', attendees);
+            }
+
+            // Request Google Meet link
+            event.put('conferenceData', new Map<String,Object>{
+                'createRequest' => new Map<String,Object>{
+                    'requestId' => String.valueOf(Datetime.now().getTime()),
+                    'conferenceSolutionKey' => new Map<String,Object>{ 'type' => 'hangoutsMeet' }
+                }
+            });
+
+            req.setBody(JSON.serialize(event));
+
+            Http http = new Http();
+            HttpResponse res = http.send(req);
+
+            if(res.getStatusCode() == 200 || res.getStatusCode() == 201){
+                Map<String,Object> responseMap = (Map<String,Object>)JSON.deserializeUntyped(res.getBody());
+
+                if(responseMap.containsKey('conferenceData')){
+                    Map<String,Object> confData = (Map<String,Object>)responseMap.get('conferenceData');
+                    if(confData.containsKey('entryPoints')){
+                        for(Object ep : (List<Object>)confData.get('entryPoints')){
+                            Map<String,Object> epMap = (Map<String,Object>)ep;
+                            if(epMap.get('entryPointType') == 'video'){
+                                result.meetLink = (String)epMap.get('uri');
+                                break;
+                            }
+                        }
+                    }
+                }
+
+                result.eventLink = (String) responseMap.get('htmlLink');
+            } else {
+                System.debug('Google API Error: ' + res.getBody());
+            }
+
+        } catch (Exception e) {
+            System.debug('Exception: ' + e.getMessage());
+        }
+
+        return result;
+    }
+}
