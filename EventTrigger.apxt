@@ -1,0 +1,42 @@
+trigger EventTrigger on Event (after insert,after update) {
+    
+    
+    Manage_All_Triggers_Settings__c settings =
+        Manage_All_Triggers_Settings__c.getInstance('GoogleMeetIntegration');
+    
+    
+    if (GoogleMeetEvent.isSapUpdate) {
+            System.debug('Skipping trigger logic because update came from Salesforce GoogleMeet.');
+            return;
+    }
+    
+
+    if (settings != null && settings.Active__c == true) {
+                if (Trigger.isInsert) {
+                    
+                    for (Event ev : Trigger.new) {
+                         
+                        if (ev.StartDateTime != null && ev.EndDateTime != null && ev.Create_Google_Meet__c == True) {
+                            
+                            System.debug('Trigger is working');
+                            System.enqueueJob(new GoogleMeetEvent(ev.Id));
+                         }
+                    }
+                    
+                }
+             
+     }
+   
+}
+
+/*
+ 
+Prerequisite: custom setting
+
+Custom setting --->	Manage_All_Triggers_Settings__c (List, Public)
+Field --> Active__c (Checkbox)
+Record ----- Name ---> GoogleMeetIntegration
+Active__c -- >true
+
+
+*/
